@@ -1,0 +1,81 @@
+CN7031 Big Data Analytics - Sameer Khan (u3118761)
+Project: Large-Scale YouTube Content Analytics and Performance Optimisation Using Apache Spark
+Dataset: common-pile/youtube (Hugging Face, CC BY 4.0), file 00000_youtube_commons.jsonl.gz
+Stack: PySpark 4.0.5, Spark SQL, Parquet, Matplotlib, Google Colab (2 cores)
+
+My tasks: A4, O1, X7, X2
+Notebook section: "Student 4" in the group notebook
+
+
+SHARED DATA PREPARATION
+- Re-ran the shared loading and cleaning pipeline from a fresh runtime and confirmed the figures:
+  45,070 rows loaded, 6 zero-duration rows removed, 45,064 retained, no duplicate video IDs.
+- Checked that channel_id has no missing values (A4, O1 and X2 depend on it).
+- Moved spark.driver.memory = 4g into the first Spark cell so the notebook runs top to bottom.
+  It was set mid-notebook before, where it has no effect on a running session.
+- Added a missing "import shutil" in the O5 disk-space cell.
+
+
+A4 - SQL WINDOW REPORTING (channel ranking and cumulative statistics)
+- Built a GROUP BY channel report (videos, hours, average length) as the baseline.
+- Used RANK() OVER (PARTITION BY published_year) for channel rank inside each year.
+- Used SUM() OVER (... ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) for running totals
+  per channel and for the cumulative share of all videos.
+- Compared ROW_NUMBER, RANK and DENSE_RANK on ties, ranking by videos vs hours,
+  and the default RANGE frame vs an explicit ROWS frame.
+Results:
+- 1,934 channels; the overall top channel (809 videos) was ranked first in only one year.
+- 12 different channels were ranked first across 18 years.
+- 113 channels (5.8%) hold half of all videos.
+- Ranking by hours instead of videos moves the top channel from 1st to 30th.
+
+
+O1 - JOIN METHODS (broadcast vs shuffle join)
+- Derived a small lookup table from the dataset: one row per channel (1,934 rows) with a size tier.
+- Joined it to the video table (45,064 rows) three ways: forced sort-merge (merge hint),
+  forced broadcast (F.broadcast) and no hint.
+- Verified equal results with row counts and exceptAll in both directions.
+- Compared physical plans, runtimes (median of 7 runs) and Spark UI shuffle metrics.
+Results:
+- Both joins return exactly the same 45,064 rows.
+- Sort-merge: 2 shuffles + 2 sorts, about 47,000 shuffled records (1.8 MB).
+- Broadcast: no shuffle, no sort. Median 0.14 s vs 0.31 s for sort-merge.
+- With no hint Spark picks broadcast itself (lookup is 121 KiB, threshold is 10 MB).
+
+
+X7 - FILTERED AND PARTITIONED PARQUET FILES (by publication year)
+- Filtered videos with a transcript published 2015-2024 (41,695 rows).
+- Wrote three layouts to /content/output/:
+    x7_flat            unpartitioned copy (control)
+    x7_by_year         repartition("published_year") + write.partitionBy("published_year")
+    x7_by_year_month   partitionBy year and month, no repartition (small-file test)
+- Read back and verified row counts, video IDs, per-year counts and transcript hashes.
+- Timed three queries on each layout: one year, a three-year range, and no year filter.
+Results:
+- One-year query reads 74 MB instead of 425 MB (-83%) and runs about 1.7x faster (5.6 s -> 3.3 s).
+- Year+month layout creates 448 files (231 under 1 MB) vs 10 files for year only.
+- Full-scan query on year+month: 21 tasks and 25.2 s vs 7 tasks and 19.0 s for flat files.
+Problem solved:
+- First write failed with java.lang.OutOfMemoryError (default 1 GB driver heap).
+  Fixed by setting driver memory in the first Spark cell and reducing the Parquet
+  read batch size and row-group size.
+
+
+X2 - APPROXIMATE CALCULATIONS (exact vs approximate distinct channel counts)
+- Compared countDistinct with approx_count_distinct at rsd = 0.05 and rsd = 0.01.
+- Tested three columns: channel_id, video id and individual tags.
+- Repeated on a grouped report: distinct channels per publication year.
+- Compared runtimes (median of 7 runs), plans and Spark UI shuffle metrics.
+Results:
+- Channels: exact 1,934; approx 1,944 (0.52% error) at 0.05 and 1,937 (0.16%) at 0.01.
+- rsd = 0.05 saved time only on higher-cardinality columns (23% for video ids, 17% for tags).
+- rsd = 0.01 was 6 to 22 times slower than the exact count.
+- Per-year report at rsd = 0.05: up to 10.5% error and the ranking of years changed.
+- Conclusion: exact count is the better choice at this data size.
+
+
+FAIR-TIMING RULES USED IN ALL PERFORMANCE TESTS
+- One untimed warm-up run, then repeated timed runs in rotating order, median reported.
+- Inputs cached where the test is about the operation and not about file reading.
+- Results checked for equality before comparing speed.
+- Spark UI stage metrics (tasks, input size, shuffle write, spill) read through the UI REST API.
